@@ -1,5 +1,10 @@
 # Terraform Cato Bulk Internet Firewall Rules Module
 
+> [!IMPORTANT]
+> This module targets the Cato Terraform provider `2.0.0` (general
+> availability). Ensure your configuration resolves provider `2.0.0` or newer.
+
+
 This module allows you to bulk import Internet Firewall (IFW) rules and sections from a JSON configuration file, and define the order of those rules and sections within the Cato policy.
 
 ## Usage
@@ -173,40 +178,150 @@ The final policy structure will be:
 
 ## Working with Existing Rules (Brownfield Deployments)
 
-For brownfield deployments where you have existing Internet Firewall rules in your Cato Management Application, you can use the Cato CLI to export and import these rules into Terraform state.
+If your Cato Management Application already has a live Internet Firewall policy, don't recreate it — **adopt** it. Adoption is a three-part flow: export the live policy to JSON, point this module at that JSON, then import the existing objects into Terraform state so that your first `terraform apply` changes nothing in the live tenant.
 
-### Installing and Configuring Cato CLI
+Two import paths are supported:
 
-1. **Install the Cato CLI:**
-   ```bash
-   pip3 install catocli
-   ```
+| Path | Style | Preview before state changes? |
+|------|-------|-------------------------------|
+| **Option A (recommended)** — native Terraform `import` blocks in a one-shot `migration.tf` | Declarative | Yes — `terraform plan` shows the complete adoption before state is touched |
+| **Option B** — `catocli import if_rules_to_tf` | Imperative (runs `terraform import` per resource) | No — state is mutated as the command runs |
 
-2. **Configure the CLI with your Cato credentials:**
-   ```bash
-   catocli configure set
-   ```
-   This will prompt you for your Cato Management Application credentials and account information.
+Both paths rely on the same module convention: every `for_each` state address is keyed by **name** (rule name, section name, sub-policy name), so import targets line up 1:1 against the exported JSON with no hand-mapping.
 
-### Exporting Existing Rules
+### Step 1 — Install and configure the Cato CLI
 
-To export your existing Internet Firewall rules and sections into the JSON format required by this module:
+```bash
+pip3 install catocli
+catocli configure set
+```
+
+`catocli configure set` prompts for your Cato API key and account ID and stores them as a named profile (AWS-CLI style).
+
+### Step 2 — Export the live policy
 
 ```bash
 catocli export if_rules
 ```
 
-This command will generate a JSON file containing all your existing IFW rules and sections in the correct format for this Terraform module.
+This writes `config_data/all_ifw_rules_and_sections.json` in exactly the format this module consumes. The export also captures each object's live ID (`sections[].section_id`, `rules[].rule.id`, `sub_policies[].sub_policy_id`) — these are the brownfield **import keys** used in Step 4, and are ignored on greenfield applies.
 
-### Importing Rules into Terraform State
+### Step 3 — Point the module at the export
 
-Once you have the JSON configuration file, you can import the existing rules and sections into Terraform state. This is useful for:
+```hcl
+module "if_rules" {
+  source = "catonetworks/bulk-if-rules/cato"
 
-- **Brownfield deployments**: Managing existing rules with Terraform
-- **Backup and restore**: Restoring rules to a known good state after unintended changes
-- **State management**: Bringing existing infrastructure under Terraform control
+  ifw_rules_json_file_path = "./config_data/all_ifw_rules_and_sections.json"
+}
+```
 
-To import the rules into Terraform state:
+Run `terraform init`, then continue to Step 4 **before** applying — an apply at this point would try to create duplicates of objects that already exist in the live policy.
+
+### Step 4 — Import the existing objects into Terraform state
+
+Whichever option you choose, the state addresses and import IDs are the same:
+
+| Object | State address | Import ID (from the export) |
+|--------|---------------|-----------------------------|
+| Section | `module.if_rules.cato_if_section.sections["<section_name>"]` | `sections[].section_id` |
+| Rule | `module.if_rules.cato_if_rule.rules["<rule_name>"]` | `rules[].rule.id` |
+| Sub-policy | `module.if_rules.cato_if_sub_policy.sub_policies["<sub_policy_name>"]` | `sub_policies[].sub_policy_id` |
+| Sub-policy rule | `module.if_rules.cato_if_rule.sub_rules["<sub_policy_name>::<rule_name>"]` | `rules[].rule.id` |
+
+`cato_bulk_if_move_rule.all_if_rules` is **never imported** — it is plan-time ordering orchestration with no live object of its own, and is created on the first apply after adoption. This is why a correct adoption plan always shows exactly `1 to add`.
+
+#### Option A (recommended) — native Terraform import blocks (`migration.tf`)
+
+Requires Terraform >= 1.7 (for `for_each` on `import` blocks). Create a one-shot `migration.tf` beside your module call. It derives every import target directly from the same JSON export the module reads, so there is nothing to hand-maintain — re-exporting refreshes both the config and the import IDs at once:
+
+<details>
+<summary>migration.tf — complete example</summary>
+
+```hcl
+locals {
+  ifw_policy = jsondecode(file("./config_data/all_ifw_rules_and_sections.json")).data.policy.internetFirewall.policy
+
+  ifw_main_sections = {
+    for s in local.ifw_policy.sections : s.section_name => s
+    if try(s.sub_policy_name, null) == null
+  }
+  ifw_main_rules = {
+    for r in local.ifw_policy.rules : r.rule.name => r.rule
+    if try(r.sub_policy_name, null) == null
+  }
+  ifw_sub_policies = {
+    for sp in try(local.ifw_policy.sub_policies, []) : sp.sub_policy_name => sp
+  }
+  ifw_sub_rules = {
+    for r in local.ifw_policy.rules : "${r.sub_policy_name}::${r.rule.name}" => r.rule
+    if try(r.sub_policy_name, null) != null
+  }
+}
+
+import {
+  for_each = local.ifw_main_sections
+  to       = module.if_rules.cato_if_section.sections[each.key]
+  id       = each.value.section_id
+}
+
+import {
+  for_each = local.ifw_main_rules
+  to       = module.if_rules.cato_if_rule.rules[each.key]
+  id       = each.value.id
+}
+
+import {
+  for_each = local.ifw_sub_policies
+  to       = module.if_rules.cato_if_sub_policy.sub_policies[each.key]
+  id       = each.value.sub_policy_id
+}
+
+import {
+  for_each = local.ifw_sub_rules
+  to       = module.if_rules.cato_if_rule.sub_rules[each.key]
+  id       = each.value.id
+}
+
+# cato_bulk_if_move_rule.all_if_rules is plan-time ordering orchestration —
+# it has no live object of its own, so it is never imported; it's created on
+# the first apply after the resources above are adopted.
+#
+# Sub-sections (sections[] entries with sub_policy_name set) have no
+# resource to import into: cato_if_section has no sub-policy parenting yet
+# (see "Known provider gaps" below). They stay export/import-only, surfaced
+# via the unmanaged_sub_sections output.
+```
+
+</details>
+
+Preview the adoption — nothing touches state during a plan:
+
+```bash
+terraform plan
+```
+
+Expect:
+
+```
+Plan: N to import, 1 to add, 0 to change, 0 to destroy.
+```
+
+- **`N to import`** — every live section, rule, and sub-policy, adopted at its name-keyed address.
+- **`1 to add`** — the `cato_bulk_if_move_rule` ordering resource (never imported; see the note above).
+- **Any `to change`** — the JSON export is stale relative to the live policy. **Stop and re-export** (`catocli export if_rules`) rather than letting `terraform apply` overwrite live rules with stale config.
+
+Once the plan reads clean, adopt:
+
+```bash
+terraform apply
+```
+
+Then **delete `migration.tf`** — it is one-shot by design; leaving it in place just re-evaluates the same (now no-op) import blocks on every future plan.
+
+#### Option B — `catocli import if_rules_to_tf` (imperative alternative)
+
+A prescriptive, one-command alternative for when authoring import blocks isn't practical (e.g. a fully scripted onboarding pipeline). It walks the exported JSON and runs `terraform import` for each section, rule, and sub-policy. Unlike Option A, state is mutated immediately as the command runs — there is no plan preview.
 
 ```bash
 catocli import if_rules_to_tf config_data/all_ifw_rules_and_sections.json --module-name=module.if_rules
@@ -214,34 +329,27 @@ catocli import if_rules_to_tf config_data/all_ifw_rules_and_sections.json --modu
 
 **Parameters:**
 - `config_data/all_ifw_rules_and_sections.json`: Path to your exported JSON file
-- `--module-name=module.if_rules`: The name of your Terraform module instance
+- `--module-name=module.if_rules`: The state address of your module instance (must match the `module "..."` label in your configuration)
 
-### Typical Brownfield Workflow
+#### Importing a single resource by hand
 
-1. **Export existing rules:**
-   ```bash
-   catocli export if_rules
-   ```
+The state-address table above also drives one-off prescriptive imports, useful when a single rule or section was created out-of-band and just needs to be pulled into existing state:
 
-2. **Create your Terraform configuration:**
-   ```hcl
-   module "if_rules" {
-     source = "./terraform-cato-bulk-if-rules"
-     
-     ifw_rules_json_file_path = "./config_data/all_ifw_rules_and_sections.json"
-   }
-   ```
+```bash
+terraform import 'module.if_rules.cato_if_rule.rules["My IFW Rule 1"]' <rule_id>
+terraform import 'module.if_rules.cato_if_section.sections["My IFW Section 1"]' <section_id>
+```
 
-3. **Import existing state:**
-   ```bash
-   catocli import if_rules_to_tf config_data/all_ifw_rules_and_sections.json --module-name=module.if_rules
-   ```
+### Step 5 — Verify
 
-4. **Run Terraform plan to verify:**
-   ```bash
-   terraform plan
-   ```
-   This should show no changes if the import was successful.
+```bash
+terraform plan
+```
+
+- After **Option A**, the plan should report **no changes** — the apply that performed the imports also created the ordering resource.
+- After **Option B**, the first plan shows `1 to add` (the `cato_bulk_if_move_rule` ordering resource) and nothing else; apply it once, after which plans report no changes.
+
+Any other diff means the live policy and the JSON have drifted — re-export and compare before applying.
 
 ### Backup and Restore Workflow
 
@@ -258,6 +366,70 @@ If unintended changes are made directly to rules and sections in the Cato Manage
    catocli export if_rules
    # Compare with your existing JSON file to identify changes
    ```
+
+## Sub-policies
+
+The Internet Firewall supports **sub-policies**: a nested policy, scoped by a
+`SUB_POLICY_SCOPE` rule, with its own rules and (optionally) its own
+sub-sections. This module supports creating and ordering sub-policies and
+their rules. The full JSON contract is specified in
+`ifw-sub-policy-json-design.md` (companion design doc in the
+`reference-architecture-cma-configs` repo) — this section summarizes the new
+keys and the current limitations.
+
+### New JSON keys
+
+- `data.policy.internetFirewall.policy.sub_policies[]` - one entry per
+  sub-policy: `sub_policy_name`, `description`, `enabled`, `scope` (the
+  `SUB_POLICY_SCOPE` rule's matching criteria - same shape as a rule's
+  top-level fields, minus `name`/`action`/`description`), plus
+  `sub_policy_id`/`scope_rule_id` (brownfield import keys only; ignored on
+  greenfield apply).
+- `sections[]` entries may carry `sub_policy_name` to mark a sub-section owned
+  by that sub-policy (`section_index` restarts per parent - main policy or
+  owning sub-policy).
+- `rules[]` entries may carry `sub_policy_name` to mark a rule owned by that
+  sub-policy. The rule's `section.name` is either the sub-section's name or
+  `""` when the sub-policy has no explicit sub-section.
+- `rules_in_sections[]` rows gain two optional fields:
+  - `entry_type`: `"rule"` (default) or `"sub_policy"` - a `"sub_policy"` row
+    is the sub-policy's `SUB_POLICY_SCOPE` row, positioned among its sibling
+    rules in the parent section via `index_in_section`.
+  - `sub_policy_name`: on a rule row, orders that rule *inside* the named
+    sub-policy (combined with `section_name: ""` for sub-policies without an
+    explicit sub-section).
+
+A legacy file (no `sub_policies` key, no `entry_type`/`sub_policy_name`
+anywhere) is a valid instance of this schema and produces **byte-identical**
+resource sets at today's addresses (`cato_if_section.sections["<name>"]`,
+`cato_if_rule.rules["<name>"]`) - no state migration for existing deployments.
+
+### Resources created
+
+- `cato_if_sub_policy.sub_policies` - keyed by `sub_policy_name`. Positioned
+  `LAST_IN_SECTION` under the parent section derived from its
+  `entry_type: "sub_policy"` row in `rules_in_sections`; falls back to
+  `LAST_IN_POLICY` when that parent section isn't managed by this module
+  (e.g. `"Default Outbound Internet"`, or a sub-policies-only config with no
+  custom sections at all).
+- `cato_if_rule.sub_rules` - keyed `"<sub_policy_name>::<rule_name>"`, with
+  `sub_policy_id` set to the owning `cato_if_sub_policy`.
+
+### Known provider gaps
+
+- **No sub-section resource.** The provider's `cato_if_section` has no
+  sub-policy parenting yet, so sub-sections are **export/import-only** - this
+  module does not create them. They're surfaced via the
+  `unmanaged_sub_sections` output for visibility.
+- **No ordering inside a sub-policy.** `cato_bulk_if_move_rule` does not yet
+  support reordering rules *inside* a sub-policy (its reorder input's
+  `SubRules` is always empty, and rules with an empty `SectionID` are skipped
+  from main-policy reordering). Rows that would order a rule inside a
+  sub-policy are excluded from the move resource and surfaced via the
+  `unordered_sub_policy_rules` output instead - order inside a sub-policy is
+  **creation-order best-effort only**. Sub-policies themselves (as scope rows
+  among sibling rules in a section) ARE ordered correctly, since a scope row
+  is a real rule in the live policy index with a real parent section.
 
 ## Using Module Outputs
 
@@ -425,13 +597,14 @@ These example outputs demonstrate various practical applications:
 
 | Name | Version |
 |------|---------|
-| <a name="requirement_cato"></a> [cato](#requirement\_cato) | 0.0.48 |
+| <a name="requirement_terraform"></a> [terraform](#requirement\_terraform) | >= 1.13 |
+| <a name="requirement_cato"></a> [cato](#requirement\_cato) | >= 2.0.0 |
 
 ## Providers
 
 | Name | Version |
 |------|---------|
-| <a name="provider_cato"></a> [cato](#provider\_cato) | 0.0.48 |
+| <a name="provider_cato"></a> [cato](#provider\_cato) | >= 2.0.0 |
 
 ## Modules
 
@@ -441,14 +614,17 @@ No modules.
 
 | Name | Type |
 |------|------|
-| [cato_bulk_if_move_rule.all_if_rules](https://registry.terraform.io/providers/terraform-providers/cato/0.0.48/docs/resources/bulk_if_move_rule) | resource |
-| [cato_if_rule.rules](https://registry.terraform.io/providers/terraform-providers/cato/0.0.48/docs/resources/if_rule) | resource |
-| [cato_if_section.sections](https://registry.terraform.io/providers/terraform-providers/cato/0.0.48/docs/resources/if_section) | resource |
+| [cato_bulk_if_move_rule.all_if_rules](https://registry.terraform.io/providers/catonetworks/cato/latest/docs/resources/bulk_if_move_rule) | resource |
+| [cato_if_rule.rules](https://registry.terraform.io/providers/catonetworks/cato/latest/docs/resources/if_rule) | resource |
+| [cato_if_rule.sub_rules](https://registry.terraform.io/providers/catonetworks/cato/latest/docs/resources/if_rule) | resource |
+| [cato_if_section.sections](https://registry.terraform.io/providers/catonetworks/cato/latest/docs/resources/if_section) | resource |
+| [cato_if_sub_policy.sub_policies](https://registry.terraform.io/providers/catonetworks/cato/latest/docs/resources/if_sub_policy) | resource |
 
 ## Inputs
 
 | Name | Description | Type | Default | Required |
 |------|-------------|------|---------|:--------:|
+| <a name="input_allow_empty_policy"></a> [allow\_empty\_policy](#input\_allow\_empty\_policy) | Safety guard: fail planning when the policy JSON contains 0 rules unless explicitly allowed. Protects against a truncated or wrong-tenant export destroying the live policy. Set true only for intentional greenfield/teardown. | `bool` | `false` | no |
 | <a name="input_ifw_rules_json_file_path"></a> [ifw\_rules\_json\_file\_path](#input\_ifw\_rules\_json\_file\_path) | Path to the json file containing the ifw rule data. | `string` | n/a | yes |
 | <a name="input_section_to_start_after_id"></a> [section\_to\_start\_after\_id](#input\_section\_to\_start\_after\_id) | The ID of the section after which to start adding rules. | `string` | `null` | no |
 
@@ -471,4 +647,9 @@ No modules.
 | <a name="output_section_names"></a> [section\_names](#output\_section\_names) | List of all created section names |
 | <a name="output_sections"></a> [sections](#output\_sections) | Map of all created Internet Firewall sections with their details |
 | <a name="output_sections_to_rules_mapping"></a> [sections\_to\_rules\_mapping](#output\_sections\_to\_rules\_mapping) | Mapping of sections to their assigned rules with ordering |
+| <a name="output_sub_policy_ids"></a> [sub\_policy\_ids](#output\_sub\_policy\_ids) | Map of sub-policy names to their IDs |
+| <a name="output_sub_policy_scope_rule_ids"></a> [sub\_policy\_scope\_rule\_ids](#output\_sub\_policy\_scope\_rule\_ids) | Map of sub-policy names to the ID of their underlying SUB\_POLICY\_SCOPE rule |
+| <a name="output_sub_rule_ids"></a> [sub\_rule\_ids](#output\_sub\_rule\_ids) | Map of sub-rules (keyed "<sub\_policy\_name>::<rule\_name>") to their IDs |
+| <a name="output_unmanaged_sub_sections"></a> [unmanaged\_sub\_sections](#output\_unmanaged\_sub\_sections) | Sub-sections present in the JSON that this module cannot yet manage (no cato\_if\_section sub-policy parenting in the provider). Informational only. |
+| <a name="output_unordered_sub_policy_rules"></a> [unordered\_sub\_policy\_rules](#output\_unordered\_sub\_policy\_rules) | rules\_in\_sections rows that order a rule inside a sub-policy, which cato\_bulk\_if\_move\_rule does not yet support. Informational only. |
 <!-- END_TF_DOCS -->
