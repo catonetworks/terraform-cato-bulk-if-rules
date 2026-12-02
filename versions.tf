@@ -2,7 +2,7 @@ terraform {
   required_providers {
     cato = {
       source = "catonetworks/cato"
-      # version = ">= 0.0.5"
+      # version = ">= 2.0.1"
       version = ">= 2.0.0"
     }
   }
