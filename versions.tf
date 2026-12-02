@@ -6,5 +6,5 @@ terraform {
       version = ">= 2.0.0"
     }
   }
-  required_version = ">= 1.13"
+  required_version = ">= 1.5"
 }
