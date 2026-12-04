@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.12 (2026-12-03)
+
+### Changes
+- Lower the required Terraform core version to `>= 1.5` (was `>= 1.13`) for broader compatibility.
+- README: note potential incompatibility with older Terraform provider schemas (ENG-172967).
+
+
 ## 0.0.11 (2026-12-01)
 
 ### Changes
