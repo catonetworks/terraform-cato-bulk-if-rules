@@ -100,15 +100,16 @@ locals {
     for row in local.rules_in_sections_data : row
     if try(row.entry_type, "rule") == "sub_policy" && !contains(keys(local.sections_data), row.section_name)
   ]
-  # Convert rules to map for provider schema compatibility. enabled/description
-  # are Optional+Computed in the move-rule schema and the provider always writes
-  # the live API value into rule_data post-apply, so supply them here (from the
-  # created rule) to avoid a "was null, but now ..." inconsistent-result on apply.
-  # try()-guarded: sub-policy scope rows have no cato_if_rule and fall back to null.
+  # Convert rules to map for provider schema compatibility. `description` is
+  # Optional+Computed in the move-rule schema and the provider writes the live API
+  # value post-apply, so supply it here (from the created rule) to avoid a
+  # "was null, but now ..." inconsistent-result on apply. `enabled` is DEPRECATED on
+  # the move-rule (use cato_if_rule.rule.enabled, which already manages enablement),
+  # so it is no longer populated here. try()-guarded: sub-policy scope rows have no
+  # cato_if_rule and fall back to null.
   rules_data = {
     for rule in local.main_policy_move_rows :
     rule.rule_name => merge(rule, {
-      enabled     = try(cato_if_rule.rules[rule.rule_name].rule.enabled, null)
       description = try(cato_if_rule.rules[rule.rule_name].rule.description, null)
     })
   }
