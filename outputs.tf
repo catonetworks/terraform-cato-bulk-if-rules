@@ -74,7 +74,7 @@ output "block_rules" {
 output "bulk_move_operation" {
   description = "Details of the bulk move operation"
   value = {
-    section_to_start_after_id = cato_bulk_if_move_rule.all_if_rules.section_to_start_after_id
+    section_id_to_start_after = cato_bulk_if_move_rule.all_if_rules.section_to_start_after_id
     rules_moved               = length(local.rules_data)
     sections_created          = length(local.sections_data)
     rule_data                 = cato_bulk_if_move_rule.all_if_rules.rule_data

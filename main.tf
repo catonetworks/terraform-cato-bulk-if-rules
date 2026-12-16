@@ -29,10 +29,38 @@ locals {
     local.sections_by_index[index]
   ]
   # Convert sections to map for provider schema compatibility
-  sections_data = {
+  _sections_base = {
     for section in local.sections_data_list :
     section.section_name => section
   }
+
+  # Section reconciliation for the move-rule. A main-policy rule with section_name
+  # "" (or a section absent from sections[]) must still resolve to a real section,
+  # or the published cato_bulk_if_move_rule fails "section '' not found". Resolve
+  # ONE section per main-policy rule: rules_in_sections.section_name -> the rule's
+  # own rule.section.name -> a synthesized default section (materialized only when
+  # some rule actually resolves to it). Sub-policy scope rows are left untouched.
+  _default_section_name = "Default Section"
+  _rule_section_by_name = {
+    for r in local.main_rules_data : r.rule.name => trimspace(try(r.rule.section.name, ""))
+  }
+  _resolved_section_name = {
+    for row in local.rules_in_sections_data : row.rule_name => (
+      trimspace(try(row.section_name, "")) != "" ? trimspace(row.section_name) : (
+        try(local._rule_section_by_name[row.rule_name], "") != "" ? local._rule_section_by_name[row.rule_name] : local._default_section_name
+      )
+    )
+    if try(row.sub_policy_name, null) == null
+  }
+  _default_section_used = contains(values(local._resolved_section_name), local._default_section_name)
+  _max_section_index    = length(local.sections_data_list) > 0 ? max([for s in local.sections_data_list : tonumber(s.section_index)]...) : 0
+
+  sections_data = merge(
+    local._sections_base,
+    local._default_section_used && !contains(keys(local._sections_base), local._default_section_name) ? {
+      (local._default_section_name) = { section_name = local._default_section_name, section_index = local._max_section_index + 1 }
+    } : {}
+  )
 
   # Sub-sections: NOT managed by this module yet (cato_if_section has no
   # sub-policy parenting) — exposed via the unmanaged_sub_sections output
@@ -110,7 +138,12 @@ locals {
   rules_data = {
     for rule in local.main_policy_move_rows :
     rule.rule_name => merge(rule, {
-      description = try(cato_if_rule.rules[rule.rule_name].rule.description, null)
+      # Main-policy rows: feed the reconciled section (sectionless -> synthesized
+      # default section) so the move-rule never receives "". Sub-policy scope rows
+      # are absent from _resolved_section_name and keep their own (already section-
+      # filtered) section_name via the try() fallback.
+      section_name = try(local._resolved_section_name[rule.rule_name], rule.section_name)
+      description  = try(cato_if_rule.rules[rule.rule_name].rule.description, null)
     })
   }
 
@@ -221,6 +254,7 @@ locals {
         destination = {
           for k, v in {
             app_category             = try(length(entry.rule.destination.appCategory), 0) > 0 ? [for cat in entry.rule.destination.appCategory : can(cat.name) ? { name = cat.name } : { id = cat.id }] : null
+            group                    = try(length(entry.rule.destination.group), 0) > 0 ? [for group in entry.rule.destination.group : can(group.name) ? { name = group.name } : { id = group.id }] : null
             application              = try(length(entry.rule.destination.application), 0) > 0 ? [for app in entry.rule.destination.application : can(app.name) ? { name = app.name } : { id = app.id }] : null
             custom_app               = try(length(entry.rule.destination.customApp), 0) > 0 ? [for app in entry.rule.destination.customApp : can(app.name) ? { name = app.name } : { id = app.id }] : null
             custom_category          = try(length(entry.rule.destination.customCategory), 0) > 0 ? [for cat in entry.rule.destination.customCategory : can(cat.name) ? { name = cat.name } : { id = cat.id }] : null
@@ -322,6 +356,7 @@ locals {
               destination = {
                 for k, v in {
                   app_category             = try(length(exception.destination.appCategory), 0) > 0 ? [for cat in exception.destination.appCategory : { name = cat.name }] : null
+                  group                    = try(length(exception.destination.group), 0) > 0 ? [for group in exception.destination.group : can(group.name) ? { name = group.name } : { id = group.id }] : null
                   application              = try(length(exception.destination.application), 0) > 0 ? [for app in exception.destination.application : { name = app.name }] : null
                   custom_app               = try(length(exception.destination.customApp), 0) > 0 ? [for app in exception.destination.customApp : { name = app.name }] : null
                   custom_category          = try(length(exception.destination.customCategory), 0) > 0 ? [for cat in exception.destination.customCategory : { name = cat.name }] : null
@@ -416,7 +451,7 @@ resource "cato_bulk_if_move_rule" "all_if_rules" {
   depends_on                = [cato_if_section.sections, cato_if_rule.rules, cato_if_sub_policy.sub_policies]
   rule_data                 = local.rules_data
   section_data              = local.sections_data
-  section_to_start_after_id = var.section_to_start_after_id != null ? var.section_to_start_after_id : null
+  section_to_start_after_id = var.section_id_to_start_after != null ? var.section_id_to_start_after : null
 }
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -510,6 +545,7 @@ resource "cato_if_sub_policy" "sub_policies" {
       destination = {
         for k, v in {
           app_category             = try(length(each.value.scope.destination.appCategory), 0) > 0 ? [for cat in each.value.scope.destination.appCategory : can(cat.name) ? { name = cat.name } : { id = cat.id }] : null
+          group                    = try(length(each.value.scope.destination.group), 0) > 0 ? [for group in each.value.scope.destination.group : can(group.name) ? { name = group.name } : { id = group.id }] : null
           application              = try(length(each.value.scope.destination.application), 0) > 0 ? [for app in each.value.scope.destination.application : can(app.name) ? { name = app.name } : { id = app.id }] : null
           custom_app               = try(length(each.value.scope.destination.customApp), 0) > 0 ? [for app in each.value.scope.destination.customApp : can(app.name) ? { name = app.name } : { id = app.id }] : null
           custom_category          = try(length(each.value.scope.destination.customCategory), 0) > 0 ? [for cat in each.value.scope.destination.customCategory : can(cat.name) ? { name = cat.name } : { id = cat.id }] : null
@@ -599,6 +635,7 @@ resource "cato_if_sub_policy" "sub_policies" {
             destination = {
               for k, v in {
                 app_category             = try(length(exception.destination.appCategory), 0) > 0 ? [for cat in exception.destination.appCategory : { name = cat.name }] : null
+                group                    = try(length(exception.destination.group), 0) > 0 ? [for group in exception.destination.group : can(group.name) ? { name = group.name } : { id = group.id }] : null
                 application              = try(length(exception.destination.application), 0) > 0 ? [for app in exception.destination.application : { name = app.name }] : null
                 custom_app               = try(length(exception.destination.customApp), 0) > 0 ? [for app in exception.destination.customApp : { name = app.name }] : null
                 custom_category          = try(length(exception.destination.customCategory), 0) > 0 ? [for cat in exception.destination.customCategory : { name = cat.name }] : null
@@ -662,4 +699,42 @@ resource "cato_if_rule" "sub_rules" {
   lifecycle {
     ignore_changes = [at] # create-only positioning; ordering owned by the move resource
   }
+}
+
+# ───────────────────────────────────────────────────────────────────────────
+# Brownfield adoption — import_from_ids (Terraform >= 1.16; import blocks in a
+# module). When var.import_from_ids = true, adopt this family's existing objects
+# into state by their Cato id (read from the same export JSON parsed above)
+# instead of creating them. Each for_each mirrors the matching resource's
+# for_each key EXACTLY so the import targets line up; the id comes from the
+# export. When false (default) every for_each is {} -> no imports, normal create.
+# Sections with no section_id (default-only / placeholder) are skipped: nothing
+# to import, so they are created. The move-rule + guard resources are synthetic
+# (no live object) and are never imported.
+# ───────────────────────────────────────────────────────────────────────────
+import {
+  for_each = {
+    for k, s in local.sections_data : k => s
+    if var.import_from_ids && try(s.section_id, null) != null && try(s.section_id, "") != ""
+  }
+  to = cato_if_section.sections[each.key]
+  id = each.value.section_id
+}
+
+import {
+  for_each = { for rule in local.main_rules_data : rule.rule.name => rule if var.import_from_ids }
+  to       = cato_if_rule.rules[each.key]
+  id       = each.value.rule.id
+}
+
+import {
+  for_each = { for k, v in local.sub_policies_data : k => v if var.import_from_ids }
+  to       = cato_if_sub_policy.sub_policies[each.key]
+  id       = each.value.sub_policy_id
+}
+
+import {
+  for_each = { for rule in local.sub_rules_data : "${rule.sub_policy_name}::${rule.rule.name}" => rule if var.import_from_ids }
+  to       = cato_if_rule.sub_rules[each.key]
+  id       = each.value.rule.id
 }

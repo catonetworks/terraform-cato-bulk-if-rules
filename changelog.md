@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.2.0 (2026-12-16)
+
+### Features
+- Map `destination.group` on IFW rules (and rule exceptions / sub-policy scope), so advanced (app-category) groups can be referenced from Internet Firewall rules.
+
+### Fixes
+- Preserve the export's real "Default Section" `section_id` on import so it is adopted instead of recreated — the synthesized default-section placeholder no longer clobbers it.
+
+## 0.1.1 (2026-12-15)
+
+### Fixes
+- Fixed move-rule section resolution: main-policy/sectionless rules now resolve
+  to a synthesized default section instead of erroring "section not found". Each
+  main-policy rule's section is resolved (`rules_in_sections.section_name` -> the
+  rule's own `rule.section.name` -> a "Default Section" materialized only when
+  some rule needs it), so `cato_bulk_if_move_rule` never receives an empty
+  section name. Sub-policy scope rows are left untouched.
+
+## 0.1.0 (2026-12-15)
+
+### Breaking Changes
+- BREAKING: renamed input `section_to_start_after_id` → `section_id_to_start_after` (provider argument unchanged).
+
 ## 0.0.15 (2026-12-13)
 
 ### Fixes
